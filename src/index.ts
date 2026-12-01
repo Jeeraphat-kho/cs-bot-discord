@@ -180,11 +180,16 @@ async function respond(message: Message, prompt: string): Promise<void> {
     try {
       // ถ้าคำถามเกี่ยวกับข้อมูลล่าสุด ให้โมเดลค้นเว็บเอง (พร้อมแหล่งอ้างอิง)
       const useSearch = shouldSearch(prompt);
-      const { answer, citations } = await chatWithSearch(getHistory(key), prompt, {
+
+      // ถ้าผู้ใช้พิมพ์ "ค้นหา ..." ให้ตัดคำสั่งออกก่อนส่งให้โมเดล
+      const cleaned = useSearch ? stripSearchPrefix(prompt) : prompt;
+      const question = cleaned.length >= 3 ? cleaned : prompt;
+
+      const { answer, citations } = await chatWithSearch(getHistory(key), question, {
         search: useSearch,
       });
 
-      addTurn(key, { role: "user", content: prompt });
+      addTurn(key, { role: "user", content: question });
       addTurn(key, { role: "assistant", content: answer });
 
       const sources =
@@ -213,9 +218,12 @@ async function respond(message: Message, prompt: string): Promise<void> {
 /**
  * เปิด HTTP server เล็ก ๆ ไว้ตรวจสุขภาพ (health check)
  * แพลตฟอร์มคลาวด์หลายเจ้า (Fly.io / Render) ต้องการ URL ที่ตอบกลับ 200
+ * และบางเจ้าจะกำหนด PORT ให้เราใช้
  */
 function startHealthServer(port: number): void {
-  if (port <= 0) {
+  const actualPort = Number(process.env.PORT) || port;
+
+  if (actualPort <= 0) {
     console.log("ปิด health server (HEALTH_PORT=0)");
     return;
   }
@@ -230,8 +238,10 @@ function startHealthServer(port: number): void {
     response.end("not found");
   });
 
-  server.listen(port, "0.0.0.0", () => {
-    console.log(`health server พร้อมใช้งานที่ http://0.0.0.0:${port}/health`);
+  server.listen(actualPort, "0.0.0.0", () => {
+    console.log(
+      `health server พร้อมใช้งานที่ http://0.0.0.0:${actualPort}/health`,
+    );
   });
 
   server.on("error", (error) => {
