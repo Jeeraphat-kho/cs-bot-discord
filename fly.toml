@@ -1,0 +1,35 @@
+# Fly.io — รันบอท 24/7 โดยไม่ต้องเปิดเครื่องตัวเอง
+# ใช้คำสั่ง:
+#   fly launch --no-deploy --copy-config --name cscmu45-bot
+#   fly secrets set DISCORD_TOKEN=... DISCORD_CLIENT_ID=... OPENAI_API_KEY=...
+#   fly deploy
+app = "cscmu45-bot"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+  OPENAI_BASE_URL = "https://kob-ai.dev/v1"
+  OPENAI_MODEL = "minimax-m3.1-flash"
+  ALLOWED_CHANNELS = "ai"
+  PREFIX = "!"
+  MESSAGE_CONTENT_INTENT = "true"
+  MAX_TOKENS = "2000"
+  MIN_RESPONSE_TOKENS = "1200"
+
+# บอทเป็น process ต่อเนื่อง ไม่ใช่เว็บ จึงต้องเปิด port แบบ TCP
+[[services]]
+  internal_port = 3000
+  protocol = "tcp"
+
+  [[services.ports]]
+    port = 3000
+
+  [[services.tcp_checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "get"
+    path = "/health"

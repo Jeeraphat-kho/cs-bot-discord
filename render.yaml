@@ -1,0 +1,30 @@
+services:
+  - type: worker
+    name: cscmu45-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    autoDeploy: true
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: DISCORD_CLIENT_ID
+        sync: false
+      - key: DISCORD_GUILD_ID
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        value: https://kob-ai.dev/v1
+      - key: OPENAI_MODEL
+        value: minimax-m3.1-flash
+      - key: ALLOWED_CHANNELS
+        value: ai
+      - key: PREFIX
+        value: "!"
+      - key: MESSAGE_CONTENT_INTENT
+        value: "true"
+      - key: MAX_TOKENS
+        value: "2000"
+      - key: MIN_RESPONSE_TOKENS
+        value: "1200"

@@ -1,0 +1,15 @@
+services:
+  bot:
+    build: .
+    image: cscmu45-bot:latest
+    container_name: cscmu45-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
