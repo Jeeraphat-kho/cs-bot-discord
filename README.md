@@ -32,8 +32,9 @@ npm install
    - *ถ้ายังไม่เปิด บอทจะยังทำงานได้ แต่ใช้ได้เฉพาะ slash command (อ่านข้อความใน channel ไม่ได้)*
    - ตรวจสถานะได้ในเซิร์ฟเวอร์ด้วยคำสั่ง `/status`
    - 💡 ใน Portal รุ่นใหม่บางครั้งชื่อหัวข้อแสดงเป็น "ส่งข้อความ" ในคอลัมน์ "การอนุญาตข้อความ" (ไม่ใช่หัวข้อ "การอนุญาตตามอิทธิพล" ซึ่งเป็นตัวคำนวณสิทธิ์) และบันทึกอัตโนมัติ ไม่ต้องกดปุ่มบันทึก
-6. เชิญบอทเข้าเซิร์ฟเวอร์ (ลิงก์สำหรับบอทนี้):
-   ```   ```
+6. เชิญบอทเข้าเซิร์ฟเวอร์ ผ่านหน้า **OAuth2 → URL Generator** ใน Developer Portal
+   - เลือก scope: `bot`, `applications.commands`
+   - กด **Copy Link** แล้วเปิดลิงก์นั้นเพื่อเชิญบอทเข้าเซิร์ฟเวอร์
    - สิทธิ์ที่ต้องมี: `View Channel`, `Send Messages`, `Send Messages in Threads`, `Embed Links`, `Read Message History`, `Use Slash Commands`, `Add Reactions`, `Use External Emojis`
 
 ### 3. ตั้งค่าไฟล์ `.env`
