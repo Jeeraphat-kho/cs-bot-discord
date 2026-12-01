@@ -253,12 +253,14 @@ export async function webSearch(
     apiKey?: string;
     baseUrl?: string;
     model?: string;
+    /** false = ข้าม native web search ไปใช้ DuckDuckGo/Wikipedia ทันที */
+    useNative?: boolean;
   } = {},
 ): Promise<SearchBundle> {
   const trimmed = query.trim();
 
   // 1) ลอง native web search ของ Kob AI ก่อน (คุณภาพดีที่สุด)
-  if (options.apiKey && options.baseUrl && options.model) {
+  if (options.useNative !== false && options.apiKey && options.baseUrl && options.model) {
     const native = await nativeSearch(
       trimmed,
       options.apiKey,

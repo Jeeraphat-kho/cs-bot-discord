@@ -115,7 +115,7 @@ npm run build && npm start   # โหมด production
 @บอท ข่าวฟุตบอลโลกล่าสุดคืออะไร
 ```
 
-> ใช้เวลาประมาณ 8–30 วินาที บอทจะรอให้เสร็จแล้วแก้ข้อความเดิม (ไม่เกินลิมิต 3 วินาทีของ Discord)
+> ใช้เวลาประมาณ 8–30 วินาที บอทจะรอให้เสร็จแล้วแก้ข้อความเดิม โดยใช้ `deferReply` จึงไม่ติดลิมิต 3 วินาทีของ Discord
 
 ## ☁️ รัน 24 ชั่วโมง (ไม่ต้องเปิดคอมพิวเตอร์)
 
@@ -129,12 +129,14 @@ docker compose up -d --build
 docker compose logs -f bot
 ```
 
-หรือใช้สคริปต์ `deploy-vps.sh` (Ubuntu/Debian) ที่ติดตั้ง Docker และ PM2 ให้อัตโนมัติ:
+หรือใช้สคริปต์ `deploy-vps.sh` (Ubuntu/Debian) ที่ build และ restart ให้อัตโนมัติ:
 
 ```bash
 chmod +x deploy-vps.sh
-sudo ./deploy-vps.sh
+./deploy-vps.sh
 ```
+
+> สคริปต์นี้ต้องมี Docker + Docker Compose ติดตั้งไว้บน VPS ก่อน (`curl -fsSL https://get.docker.com | sh`)
 
 ### ทางเลือกที่ 2: แพลตฟอร์มคลาวด์ (ไม่ต้องจัดการเครื่องเอง)
 
