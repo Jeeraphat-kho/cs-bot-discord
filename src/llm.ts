@@ -2,7 +2,8 @@ import OpenAI from "openai";
 import type { ChatCompletionMessage } from "openai/resources/chat/completions";
 import { config } from "./config.js";
 import type { ChatTurn } from "./memory.js";
-import { webSearch } from "./search.js";
+import { fetchUrlsContext, thaiNow, webSearch, type SearchResult } from "./search.js";
+import { hasPendingThinkBlock, stripThinkingTags } from "./utils.js";
 
 let client: OpenAI | undefined;
 
@@ -10,11 +11,18 @@ function getClient(): OpenAI {
   if (!client) {
     client = new OpenAI({
       apiKey: config.openAiApiKey,
+      timeout: config.llmTimeoutMs,
+      maxRetries: 1,
       ...(config.openAiBaseUrl ? { baseURL: config.openAiBaseUrl } : {}),
     });
   }
   return client;
 }
+
+// จดจำว่า endpoint ปัจจุบันรองรับ native web_search_preview หรือไม่
+// เพื่อไม่ให้เสียเวลายิงซ้ำและรอ error ทุกรอบเมื่อใช้ OpenAI / OpenRouter / Ollama
+let nativeSearchDisabledUntil = 0;
+const NATIVE_SEARCH_COOLDOWN_MS = 10 * 60 * 1000;
 
 export interface Citation {
   url: string;
@@ -26,9 +34,47 @@ export interface ChatResult {
   citations: Citation[];
 }
 
-function buildMessages(history: ChatTurn[], prompt: string): OpenAI.Chat.ChatCompletionMessageParam[] {
+export interface ChatProgressState {
+  thinking: boolean;
+}
+
+export interface ChatOptions {
+  search?: boolean;
+  imageUrls?: string[];
+  onProgress?: (partialText: string, state: ChatProgressState) => void | Promise<void>;
+}
+
+function buildSystemPrompt(): string {
   return [
-    { role: "system", content: config.systemPrompt },
+    config.systemPrompt,
+    "",
+    "บริบทเวลาปัจจุบัน:",
+    `- วันและเวลาปัจจุบัน (เวลาไทย Asia/Bangkok): ${thaiNow()}`,
+    "- ใช้ข้อมูลเวลานี้ตอบคำถามเกี่ยวกับวันนี้/วันที่/เวลาปัจจุบันได้ทันทีโดยไม่ต้องเดา",
+  ].join("\n");
+}
+
+function buildUserContent(
+  prompt: string,
+  imageUrls?: string[],
+): string | OpenAI.Chat.ChatCompletionContentPart[] {
+  if (!imageUrls || imageUrls.length === 0) {
+    return prompt;
+  }
+  const parts: OpenAI.Chat.ChatCompletionContentPart[] = [{ type: "text", text: prompt }];
+  for (const url of imageUrls.slice(0, 3)) {
+    parts.push({ type: "image_url", image_url: { url } });
+  }
+  return parts;
+}
+
+function buildMessages(
+  history: ChatTurn[],
+  prompt: string,
+  imageUrls?: string[],
+): OpenAI.Chat.ChatCompletionMessageParam[] {
+  return [
+    { role: "system", content: buildSystemPrompt() },
     ...history.map(
       (turn) =>
         ({
@@ -36,174 +82,388 @@ function buildMessages(history: ChatTurn[], prompt: string): OpenAI.Chat.ChatCom
           content: turn.content,
         }) as OpenAI.Chat.ChatCompletionMessageParam,
     ),
-    { role: "user", content: prompt },
+    { role: "user", content: buildUserContent(prompt, imageUrls) },
   ];
 }
 
+function getEffectiveMaxTokens(minimum = 0): number {
+  return Math.max(config.maxTokens, minimum);
+}
+
 /**
- * เรียกโมเดลและดึงคำตอบออกมา (พร้อม retry สำหรับ reasoning model)
- * @param tools เครื่องมือที่ให้โมเดลใช้ เช่น web_search_preview
+ * เรียกโมเดลแบบไม่สตรีม (ใช้กับ native tool calls หรือเป็น fallback เมื่อสตรีมไม่ได้)
  */
 async function askModel(
   messages: OpenAI.Chat.ChatCompletionMessageParam[],
-  tools?: OpenAI.Chat.ChatCompletionTool[],
+  options: {
+    tools?: OpenAI.Chat.ChatCompletionTool[];
+    temperature?: number;
+    maxTokens?: number;
+  } = {},
 ): Promise<ChatCompletionMessage | undefined> {
+  const temperature = options.temperature ?? config.temperature;
+  const initialTokens = getEffectiveMaxTokens(options.maxTokens ?? 0);
+
   let completion = await getClient().chat.completions.create({
     model: config.model,
     messages,
-    temperature: 0.8,
-    max_tokens: config.maxTokens,
-    ...(tools ? { tools } : {}),
+    temperature,
+    max_tokens: initialTokens,
+    ...(options.tools ? { tools: options.tools } : {}),
   });
 
-  let answer = extractAnswer(completion.choices[0]?.message);
+  const firstMessage = completion.choices[0]?.message;
+  const answer = extractCleanText(firstMessage);
 
-  // reasoning model อาจใช้โทเคนไปกับการคิดจนหมดก่อนตอบ -> ลองให้โทเคนเพิ่มอีกครั้ง
-  if (!answer) {
-    completion = await getClient().chat.completions.create({
-      model: config.model,
-      messages,
-      temperature: 0.8,
-      max_tokens: Math.max(config.maxTokens, config.minResponseTokens),
-      ...(tools ? { tools } : {}),
-    });
-    answer = extractAnswer(completion.choices[0]?.message);
+  // ถ้าเป็น reasoning model แล้วโทเคนไม่พอจน content ว่าง -> retry ด้วยโทเคนที่สูงขึ้น
+  if (!answer && !hasCitationBlocks(firstMessage)) {
+    const retryTokens = Math.max(initialTokens, config.minResponseTokens, 2400);
+    if (retryTokens > initialTokens) {
+      completion = await getClient().chat.completions.create({
+        model: config.model,
+        messages,
+        temperature,
+        max_tokens: retryTokens,
+        ...(options.tools ? { tools: options.tools } : {}),
+      });
+    }
   }
 
   return completion.choices[0]?.message;
 }
 
 /**
- * ส่งบทสนทนาให้โมเดลตอบกลับ
- * @param history ประวัติก่อนหน้าของช่องนั้น (อาจว่าง)
- * @param prompt ข้อความใหม่จากผู้ใช้
- * @param options.search เปิดให้โมเดลค้นข้อมูลสดจากอินเทอร์เน็ต
+ * เรียกโมเดลแบบสตรีมเพื่อให้ Discord แสดงข้อความคำตอบได้ทันทีที่เริ่มสร้าง
+ * หาก endpoint ไม่รองรับ streaming จะสลับไป askModel อัตโนมัติ
  */
-export async function chat(
-  history: ChatTurn[],
-  prompt: string,
-  options: { search?: boolean } = {},
+async function streamOrAskModel(
+  messages: OpenAI.Chat.ChatCompletionMessageParam[],
+  options: {
+    temperature?: number;
+    onProgress?: (partialText: string, state: ChatProgressState) => void | Promise<void>;
+  } = {},
 ): Promise<string> {
-  const tools: OpenAI.Chat.ChatCompletionTool[] | undefined = options.search
-    ? [{ type: "web_search_preview" } as unknown as OpenAI.Chat.ChatCompletionTool]
-    : undefined;
+  const temperature = options.temperature ?? config.temperature;
+  const maxTokens = getEffectiveMaxTokens(config.minResponseTokens);
 
-  const message = await askModel(buildMessages(history, prompt), tools);
+  if (config.streamReplies && options.onProgress) {
+    try {
+      const stream = await getClient().chat.completions.create({
+        model: config.model,
+        messages,
+        temperature,
+        max_tokens: maxTokens,
+        stream: true,
+      });
+
+      let rawContent = "";
+      let sawReasoning = false;
+      let lastNotifiedText = "";
+      let notifiedThinking = false;
+
+      for await (const chunk of stream) {
+        const delta = chunk.choices[0]?.delta as
+          | (OpenAI.Chat.ChatCompletionChunk.Choice.Delta & {
+              reasoning?: string | null;
+              reasoning_content?: string | null;
+            })
+          | undefined;
+        if (!delta) continue;
+
+        if (delta.reasoning_content || delta.reasoning) {
+          sawReasoning = true;
+        }
+        if (typeof delta.content === "string" && delta.content.length > 0) {
+          rawContent += delta.content;
+        }
+
+        const visible = stripThinkingTags(rawContent, true);
+        const thinking =
+          (sawReasoning && visible.length === 0) || hasPendingThinkBlock(rawContent);
+
+        if (visible.length > 0 && visible !== lastNotifiedText) {
+          lastNotifiedText = visible;
+          await options.onProgress(visible, { thinking: false });
+        } else if (thinking && !notifiedThinking && visible.length === 0) {
+          notifiedThinking = true;
+          await options.onProgress("", { thinking: true });
+        }
+      }
+
+      const finalText = stripThinkingTags(rawContent, false);
+      if (finalText.length > 0) {
+        return finalText;
+      }
+    } catch (error) {
+      // ถ้า endpoint ไม่รองรับ stream หรือเกิด error ระหว่างสตรีม ลอง non-streaming ต่อ
+      console.warn("streaming ไม่สำเร็จ — สลับไปเรียกแบบปกติ:", error);
+    }
+  }
+
+  const message = await askModel(messages, { temperature, maxTokens });
   const answer = extractAnswer(message);
-
   if (!answer) {
     throw new Error(
       "ไม่ได้รับคำตอบจากโมเดล (อาจเป็นเพราะ max_tokens น้อยเกินไปสำหรับ reasoning model)",
     );
   }
-
   return answer;
 }
 
 /**
- * ถามโมเดลโดยเปิดให้ค้นเว็บ และคืนคำตอบพร้อมแหล่งอ้างอิง
- *
- * ลำดับที่ใช้:
- * 1. Kob AI native web search (web_search_preview) — ได้คำตอบพร้อมแหล่งอ้างอิง
- * 2. ถ้า native ล้มเหลว (โมเดลไม่รองรับ / API ผิดพลาด) จะ fallback ไปที่
- *    DuckDuckGo + Wikipedia แล้วให้โมเดลสรุปจากบริบทที่ค้นได้
+ * ส่งข้อความพร้อม fallback กรณีโมเดลไม่รองรับ image_url
+ */
+async function executeWithImageFallback(
+  history: ChatTurn[],
+  prompt: string,
+  options: ChatOptions,
+  temperature?: number,
+): Promise<string> {
+  try {
+    const messages = buildMessages(history, prompt, options.imageUrls);
+    return await streamOrAskModel(messages, {
+      temperature,
+      onProgress: options.onProgress,
+    });
+  } catch (error) {
+    if (options.imageUrls && options.imageUrls.length > 0 && isBadRequestError(error)) {
+      console.warn("โมเดลไม่รองรับรูปภาพ — ลองส่งเฉพาะข้อความแทน");
+      const textPrompt = `${prompt}\n\n[หมายเหตุ: ผู้ใช้แนบรูปภาพมาด้วย แต่โมเดลที่ตั้งค่าไว้ยังไม่รองรับการอ่านรูป]`;
+      const messages = buildMessages(history, textPrompt);
+      return await streamOrAskModel(messages, {
+        temperature,
+        onProgress: options.onProgress,
+      });
+    }
+    throw error;
+  }
+}
+
+/**
+ * ส่งบทสนทนาให้โมเดลตอบกลับ (ไม่ค้นเว็บ)
+ */
+export async function chat(
+  history: ChatTurn[],
+  prompt: string,
+  options: ChatOptions = {},
+): Promise<string> {
+  return executeWithImageFallback(history, prompt, options);
+}
+
+/**
+ * ถามโมเดลพร้อมค้นข้อมูลจากเว็บ/URL/สภาพอากาศตามความเหมาะสม และคืนคำตอบพร้อมแหล่งอ้างอิง
  */
 export async function chatWithSearch(
   history: ChatTurn[],
   prompt: string,
-  options: { search?: boolean } = {},
+  options: ChatOptions = {},
 ): Promise<ChatResult> {
+  // 0) ถ้าผู้ใช้ส่งลิงก์เว็บมาด้วย ให้อ่านเนื้อหาหน้าเว็บมาเป็นบริบทก่อน
+  const urlDocs = await fetchUrlsContext(prompt);
+  if (urlDocs.length > 0 && options.search !== true) {
+    return answerWithExternalContext(history, prompt, urlDocs, options);
+  }
+
   if (options.search === false) {
-    const answer = await chat(history, prompt, { search: false });
+    const answer = await chat(history, prompt, options);
     return { answer, citations: [] };
   }
 
-  const messages = buildMessages(history, prompt);
-  const tools: OpenAI.Chat.ChatCompletionTool[] = [
-    { type: "web_search_preview" } as unknown as OpenAI.Chat.ChatCompletionTool,
-  ];
-
-  try {
-    const message = await askModel(messages, tools);
-    const answer = extractAnswer(message);
-
-    if (!answer) {
-      throw new Error("ไม่ได้รับคำตอบจากโมเดล");
-    }
-
-    return { answer, citations: extractCitations(message) };
-  } catch (error) {
-    console.warn("native web search ไม่สำเร็จ — เปลี่ยนไปใช้ fallback:", error);
-    return fallbackSearch(history, prompt);
+  // 1) ลอง fast-path (Open-Meteo สภาพอากาศสด) ก่อน เพื่อตอบไวกว่า native search มาก
+  const preSearch = await maybeRunFastSearch(prompt);
+  if (preSearch) {
+    const combinedDocs = [...urlDocs, ...preSearch.results];
+    return answerWithExternalContext(
+      history,
+      prompt,
+      combinedDocs,
+      options,
+      preSearch.context,
+    );
   }
+
+  // 2) ลอง Kob AI native web search (web_search_preview) ถ้า endpoint ยังใช้งานได้
+  if (Date.now() >= nativeSearchDisabledUntil) {
+    try {
+      const messages = buildMessages(history, prompt, options.imageUrls);
+      const tools: OpenAI.Chat.ChatCompletionTool[] = [
+        { type: "web_search_preview" } as unknown as OpenAI.Chat.ChatCompletionTool,
+      ];
+
+      const message = await askModel(messages, {
+        tools,
+        temperature: Math.min(config.temperature, 0.5),
+      });
+
+      const cleanText = extractCleanText(message);
+      const citations = extractCitations(message);
+
+      if (cleanText) {
+        return { answer: cleanText, citations };
+      }
+
+      // ถ้า Kob AI คืน content = null แต่มีเนื้อหาเว็บใน url_citation.content
+      // ให้สรุปด้วยโมเดลแทนการโยนเนื้อหาดิบยาว ๆ ลง Discord
+      const citationDocs = extractCitationContentBlocks(message);
+      if (citationDocs.length > 0) {
+        const summarized = await answerWithExternalContext(
+          history,
+          prompt,
+          citationDocs,
+          options,
+        );
+        return {
+          answer: summarized.answer,
+          citations: citations.length > 0 ? citations : summarized.citations,
+        };
+      }
+
+      throw new Error("ไม่ได้รับคำตอบจาก native web search");
+    } catch (error) {
+      if (isUnsupportedToolError(error)) {
+        nativeSearchDisabledUntil = Date.now() + NATIVE_SEARCH_COOLDOWN_MS;
+      }
+      console.warn("native web search ไม่สำเร็จ — เปลี่ยนไปใช้ fallback:", error);
+    }
+  }
+
+  // 3) Fallback: DuckDuckGo + Thai/English Wikipedia (+ URLs ถ้ามี)
+  return fallbackSearch(history, prompt, urlDocs, options);
+}
+
+async function maybeRunFastSearch(prompt: string): Promise<{
+  context: string;
+  results: SearchResult[];
+} | null> {
+  const lower = prompt.toLowerCase();
+  const isWeather = [
+    "อากาศ",
+    "อุณหภูมิ",
+    "พยากรณ์",
+    "ฝนตก",
+    "weather",
+    "forecast",
+    "temperature",
+  ].some((kw) => lower.includes(kw));
+
+  if (!isWeather) return null;
+  const bundle = await webSearch(prompt, { useNative: false });
+  if (!bundle.authoritative) return null;
+  return { context: bundle.context, results: bundle.results };
 }
 
 /**
- * ค้นเว็บด้วย DuckDuckGo / Wikipedia แล้วให้โมเดลสรุปจากบริบทที่ได้
+ * ค้นเว็บด้วย DuckDuckGo / Wikipedia แล้วให้โมเดลสรุปจากบริบทที่ได้ (รองรับ streaming)
  */
-async function fallbackSearch(history: ChatTurn[], prompt: string): Promise<ChatResult> {
-  const bundle = await webSearch(prompt, {
-    useNative: false,
-  });
+async function fallbackSearch(
+  history: ChatTurn[],
+  prompt: string,
+  extraDocs: SearchResult[],
+  options: ChatOptions,
+): Promise<ChatResult> {
+  const bundle = await webSearch(prompt, { useNative: false });
+  const allDocs = [...extraDocs, ...bundle.results];
+
+  return answerWithExternalContext(
+    history,
+    prompt,
+    allDocs,
+    options,
+    bundle.context,
+  );
+}
+
+async function answerWithExternalContext(
+  history: ChatTurn[],
+  prompt: string,
+  docs: SearchResult[],
+  options: ChatOptions,
+  preformattedContext?: string,
+): Promise<ChatResult> {
+  const contextBody =
+    preformattedContext ??
+    docs
+      .map(
+        (doc, idx) =>
+          `[${idx + 1}] ${doc.title} (${doc.source})\n${doc.snippet}\nURL: ${doc.url}`,
+      )
+      .join("\n\n");
 
   const contextPrompt = [
-    "ข้อมูลจากการค้นหาอินเทอร์เน็ต (อาจไม่ครบถ้วน ให้ตอบเฉพาะสิ่งที่มีในข้อมูลนี้):",
-    bundle.context,
+    "ใช้ข้อมูลอ้างอิงด้านล่างนี้ช่วยตอบคำถามให้ถูกต้อง กระชับ และเป็นธรรมชาติ (ถ้าข้อมูลด้านล่างไม่เพียงพอให้บอกตรง ๆ อย่าเดา):",
+    contextBody,
     "",
     `คำถามของผู้ใช้: ${prompt}`,
   ].join("\n");
 
-  const messages = buildMessages(history, contextPrompt);
-  const message = await askModel(messages);
-  const answer = extractAnswer(message);
+  const answer = await executeWithImageFallback(
+    history,
+    contextPrompt,
+    options,
+    Math.min(config.temperature, 0.5),
+  );
 
-  if (!answer) {
-    throw new Error("ไม่ได้รับคำตอบจากโมเดล (ทั้งแบบ native และ fallback)");
+  const seen = new Set<string>();
+  const citations: Citation[] = [];
+  for (const doc of docs) {
+    if (!doc.url || seen.has(doc.url)) continue;
+    seen.add(doc.url);
+    citations.push({ url: doc.url, title: doc.title });
   }
-
-  const citations: Citation[] = bundle.results.map((result) => ({
-    url: result.url,
-    title: result.title,
-  }));
 
   return { answer, citations };
 }
 
-/**
- * reasoning model อาจคืน content = null แล้วเก็บคำตอบไว้ในฟิลด์อื่น
- * จึงต้องไล่หาคำตอบจากหลายฟิลด์
- */
-function extractAnswer(message: ChatCompletionMessage | undefined): string | undefined {
+function isBadRequestError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const status = (error as { status?: number }).status;
+  return status === 400 || status === 422;
+}
+
+function isUnsupportedToolError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const status = (error as { status?: number }).status;
+  if (status === 400 || status === 404 || status === 422) return true;
+  const message = error instanceof Error ? error.message.toLowerCase() : "";
+  return (
+    message.includes("web_search") ||
+    message.includes("tool") ||
+    message.includes("unsupported")
+  );
+}
+
+/** ดึงข้อความคำตอบหลักของโมเดล (ตัด <think> ออก) */
+function extractCleanText(message: ChatCompletionMessage | undefined): string | undefined {
   if (!message) return undefined;
 
   const raw = message as ChatCompletionMessage & {
-    reasoning?: string | null;
-    reasoning_content?: string | null;
     text?: string | null;
   };
 
-  const candidates = [
-    message.content,
-    raw.reasoning_content,
-    raw.reasoning,
-    raw.text,
-  ];
-
-  for (const candidate of candidates) {
-    const text = typeof candidate === "string" ? candidate.trim() : "";
-    if (text.length > 0) return text;
+  for (const candidate of [message.content, raw.text]) {
+    if (typeof candidate !== "string") continue;
+    const cleaned = stripThinkingTags(candidate, false);
+    if (cleaned.length > 0) return cleaned;
   }
 
-  // โหมด web search ของ Kob AI อาจคืน content = null
-  // แล้วเก็บเนื้อหาเว็บไว้ใน annotations[].url_citation.content แทน
-  const blocks = getAnnotations(message)
-    .map((annotation) => annotation.url_citation?.content?.trim())
-    .filter((text): text is string => Boolean(text));
+  return undefined;
+}
 
-  if (blocks.length > 0) {
-    return blocks.join("\n\n---\n\n").slice(0, 12000);
+function extractAnswer(message: ChatCompletionMessage | undefined): string | undefined {
+  const clean = extractCleanText(message);
+  if (clean) return clean;
+
+  // Fallback สุดท้ายเฉพาะกรณีไม่มี content จริง ๆ
+  const raw = message as
+    | (ChatCompletionMessage & {
+        reasoning?: string | null;
+        reasoning_content?: string | null;
+      })
+    | undefined;
+  const fallback = raw?.reasoning_content ?? raw?.reasoning;
+  if (typeof fallback === "string" && fallback.trim().length > 0) {
+    return stripThinkingTags(fallback, false);
   }
-
   return undefined;
 }
 
@@ -213,7 +473,6 @@ interface AnnotationCitation {
   content?: string;
 }
 
-/** ดึง annotations (ผลการค้นเว็บ) ออกจากข้อความของโมเดล */
 function getAnnotations(
   message: ChatCompletionMessage | undefined,
 ): Array<{ url_citation?: AnnotationCitation }> {
@@ -225,7 +484,28 @@ function getAnnotations(
   return raw?.annotations ?? [];
 }
 
-/** ดึงลิงก์แหล่งอ้างอิงจากผลการค้นเว็บ */
+function hasCitationBlocks(message: ChatCompletionMessage | undefined): boolean {
+  return getAnnotations(message).some((a) => Boolean(a.url_citation?.content?.trim()));
+}
+
+function extractCitationContentBlocks(
+  message: ChatCompletionMessage | undefined,
+): SearchResult[] {
+  const results: SearchResult[] = [];
+  for (const annotation of getAnnotations(message)) {
+    const c = annotation.url_citation;
+    const snippet = c?.content?.trim();
+    if (!c?.url || !snippet) continue;
+    results.push({
+      title: c.title || c.url,
+      snippet: snippet.slice(0, 3500),
+      url: c.url,
+      source: "Web Search",
+    });
+  }
+  return results.slice(0, 5);
+}
+
 function extractCitations(message: ChatCompletionMessage | undefined): Citation[] {
   const citations: Citation[] = [];
   const seen = new Set<string>();

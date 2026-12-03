@@ -9,16 +9,52 @@ import {
 } from "discord.js";
 import { config, validateConfig } from "./config.js";
 import { chatWithSearch } from "./llm.js";
-import { addTurn, getHistory } from "./memory.js";
+import { addTurn, getHistory, hasHistory, seedHistory, type ChatTurn } from "./memory.js";
 import { commands, findCommand } from "./commands.js";
 import { runExclusive } from "./queue.js";
 import { shouldSearch, stripSearchPrefix } from "./search.js";
-import { errorMessage, removeMention, splitText } from "./utils.js";
+import { errorMessage, isAllowedChannelFor, removeMention, splitText } from "./utils.js";
 
 let client: Client;
 
 // ป้องกันการตอบกลับซ้ำในช่องเดียวกันจากผู้ใช้คนเดียวกัน
 const lastReplyAt = new Map<string, number>();
+
+const STREAM_EDIT_INTERVAL_MS = 950;
+const MAX_TEXT_ATTACHMENT_BYTES = 20_000;
+const TEXT_EXTENSIONS = new Set([
+  ".txt",
+  ".md",
+  ".js",
+  ".ts",
+  ".tsx",
+  ".jsx",
+  ".py",
+  ".java",
+  ".c",
+  ".cpp",
+  ".cc",
+  ".h",
+  ".hpp",
+  ".cs",
+  ".go",
+  ".rs",
+  ".php",
+  ".rb",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".sql",
+  ".html",
+  ".css",
+  ".scss",
+  ".sh",
+  ".bash",
+  ".log",
+  ".csv",
+  ".xml",
+]);
 
 function createClient(useMessageContent: boolean): Client {
   const intents: GatewayIntentBits[] = [
@@ -107,7 +143,6 @@ function isDisallowedIntentError(error: unknown): boolean {
 
 /**
  * interaction หมดอายุแล้ว เช่น ตอบช้าเกิน ~15 นาที หรือมีบอทอีกตัวตอบ interaction เดียวกัน
- * (Unknown interaction / already acknowledged)
  */
 function isExpiredInteraction(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -122,47 +157,159 @@ async function handleMessage(message: Message): Promise<void> {
   const content = message.content.trim();
 
   // บอทคุยได้เฉพาะช่องที่อนุญาตเท่านั้น
-  if (!isAllowedChannel(message)) return;
+  if (!isAllowedChannelFor(config.allowedChannels, message.channelId, message.channel)) {
+    return;
+  }
+
+  const hasAttachments = message.attachments.size > 0;
 
   // 1) โหมด @บอท
   if (message.mentions.users.has(client.user!.id)) {
     const prompt = removeMention(content, client.user!.id);
-    if (!prompt) {
+    if (!prompt && !hasAttachments && !message.reference?.messageId) {
       await message.reply("ว่าไงครับ? พิมพ์คำถามมาได้เลย 😊");
       return;
     }
-    await respond(message, prompt);
+    await respond(message, prompt || "ช่วยดูข้อมูลที่แนบ/ข้อความที่ตอบกลับให้หน่อย");
     return;
   }
 
   // 2) โหมด prefix
   if (config.prefix && content.startsWith(config.prefix)) {
     const prompt = content.slice(config.prefix.length).trim();
-    if (!prompt) return;
-    await respond(message, prompt);
+    if (!prompt && !hasAttachments && !message.reference?.messageId) return;
+    await respond(message, prompt || "ช่วยดูข้อมูลที่แนบ/ข้อความที่ตอบกลับให้หน่อย");
   }
 }
 
-/**
- * ตรวจสอบว่าช่องนี้อยู่ในรายการที่อนุญาตให้บอทตอบได้หรือไม่
- * ถ้าไม่ได้ตั้ง ALLOWED_CHANNELS = ทุกช่อง
- */
-function isAllowedChannel(message: Message): boolean {
-  if (config.allowedChannels.length === 0) return true;
-  if (config.allowedChannels.includes(message.channelId)) return true;
-
-  // ตรวจจากชื่อช่อง และจากช่องแม่ (กรณีเป็น thread ภายในช่องที่อนุญาต)
-  const names: string[] = [];
-  if ("name" in message.channel && typeof message.channel.name === "string") {
-    names.push(message.channel.name);
+/** ดึงข้อความที่ผู้ใช้กด Reply อ้างอิงถึง (ถ้ามี) เพื่อให้บอทเข้าใจบริบท */
+async function fetchReferencedContext(message: Message): Promise<string | null> {
+  if (!message.reference?.messageId) return null;
+  try {
+    const ref = await message.fetchReference();
+    const author = ref.member?.displayName || ref.author.displayName || ref.author.username;
+    const embedText = ref.embeds
+      .map((e) => [e.title, e.description].filter(Boolean).join(": "))
+      .filter(Boolean)
+      .join("\n");
+    const rawText = ref.content.trim() || embedText;
+    if (!rawText) return null;
+    const clipped = rawText.length > 1200 ? `${rawText.slice(0, 1200)}...` : rawText;
+    return `[ข้อความที่กำลังตอบกลับ จาก ${author}]:\n"""\n${clipped}\n"""`;
+  } catch {
+    return null;
   }
-  const parent = "parent" in message.channel ? message.channel.parent : undefined;
-  if (parent) {
-    if (config.allowedChannels.includes(parent.id)) return true;
-    if ("name" in parent && typeof parent.name === "string") names.push(parent.name);
+}
+
+function getExtension(filename: string): string {
+  const idx = filename.lastIndexOf(".");
+  return idx >= 0 ? filename.slice(idx).toLowerCase() : "";
+}
+
+/** อ่านไฟล์โค้ด/ข้อความ และแยกรูปภาพที่แนบมากับข้อความ */
+async function extractAttachments(message: Message): Promise<{
+  textBlocks: string[];
+  imageUrls: string[];
+}> {
+  const textBlocks: string[] = [];
+  const imageUrls: string[] = [];
+
+  for (const attachment of message.attachments.values()) {
+    const contentType = attachment.contentType?.toLowerCase() ?? "";
+    const ext = getExtension(attachment.name);
+
+    if (
+      contentType.startsWith("image/") ||
+      [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext)
+    ) {
+      if (imageUrls.length < 3) {
+        imageUrls.push(attachment.url);
+      }
+      continue;
+    }
+
+    const isTextLike =
+      contentType.startsWith("text/") ||
+      contentType.includes("json") ||
+      contentType.includes("javascript") ||
+      contentType.includes("xml") ||
+      TEXT_EXTENSIONS.has(ext);
+
+    if (!isTextLike || attachment.size > MAX_TEXT_ATTACHMENT_BYTES || textBlocks.length >= 2) {
+      continue;
+    }
+
+    try {
+      const res = await fetch(attachment.url, { signal: AbortSignal.timeout(4000) });
+      if (!res.ok) continue;
+      const body = (await res.text()).trim();
+      if (!body) continue;
+      const clipped = body.length > 6000 ? `${body.slice(0, 6000)}\n...(ตัดบางส่วน)` : body;
+      const lang = ext ? ext.slice(1) : "";
+      textBlocks.push(`[ไฟล์แนบ: ${attachment.name}]\n\`\`\`${lang}\n${clipped}\n\`\`\``);
+    } catch {
+      // ข้ามไฟล์ที่โหลดไม่สำเร็จ
+    }
   }
 
-  return names.some((name) => config.allowedChannels.includes(name));
+  return { textBlocks, imageUrls };
+}
+
+/** เติมบริบทล่าสุดจาก Discord channel กรณีบอทเพิ่งรีสตาร์ทและยังไม่มีความจำของห้องนี้ */
+async function bootstrapHistoryIfEmpty(message: Message, key: string): Promise<void> {
+  if (hasHistory(key)) return;
+  try {
+    const fetched = await message.channel.messages.fetch({ limit: 7 });
+    const botId = client.user?.id;
+    const recent = [...fetched.values()]
+      .filter((m) => m.id !== message.id)
+      .reverse();
+
+    const turns: ChatTurn[] = [];
+    for (const item of recent) {
+      const text = removeMention(item.content, botId ?? "");
+      if (!text || text.startsWith("❌")) continue;
+      if (item.author.id === botId) {
+        turns.push({ role: "assistant", content: text });
+      } else if (!item.author.bot) {
+        const name = item.member?.displayName || item.author.displayName || item.author.username;
+        turns.push({ role: "user", content: `[${name}]: ${text}` });
+      }
+    }
+
+    if (turns.length > 0) {
+      seedHistory(key, turns);
+    }
+  } catch {
+    // ไม่มีสิทธิ์อ่านประวัติหรือดึงไม่สำเร็จ — ปล่อยผ่านได้
+  }
+}
+
+function pruneCooldowns(now: number): void {
+  if (lastReplyAt.size < 400) return;
+  const maxAge = Math.max(config.cooldownMs * 10, 60_000);
+  for (const [k, ts] of lastReplyAt.entries()) {
+    if (now - ts > maxAge) {
+      lastReplyAt.delete(k);
+    }
+  }
+}
+
+/** เปิด typing indicator ต่อเนื่องจนกว่าจะหยุด */
+function startTypingLoop(message: Message): () => void {
+  const channel = message.channel;
+  if (!("sendTyping" in channel) || typeof channel.sendTyping !== "function") {
+    return () => undefined;
+  }
+
+  const trigger = () => {
+    void channel.sendTyping().catch(() => undefined);
+  };
+  trigger();
+  const timer = setInterval(trigger, 8000);
+  timer.unref?.();
+
+  return () => clearInterval(timer);
 }
 
 async function respond(message: Message, prompt: string): Promise<void> {
@@ -175,21 +322,91 @@ async function respond(message: Message, prompt: string): Promise<void> {
     return;
   }
   lastReplyAt.set(userKey, now);
+  pruneCooldowns(now);
 
   await runExclusive(key, async () => {
-    try {
-      // ถ้าคำถามเกี่ยวกับข้อมูลล่าสุด ให้โมเดลค้นเว็บเอง (พร้อมแหล่งอ้างอิง)
-      const useSearch = shouldSearch(prompt);
+    const stopTyping = startTypingLoop(message);
+    let replyMsg: Message | null = null;
+    let lastEditAt = 0;
+    let streamChain: Promise<void> = Promise.resolve();
 
-      // ถ้าผู้ใช้พิมพ์ "ค้นหา ..." ให้ตัดคำสั่งออกก่อนส่งให้โมเดล
+    try {
+      const useSearch = shouldSearch(prompt);
       const cleaned = useSearch ? stripSearchPrefix(prompt) : prompt;
       const question = cleaned.length >= 3 ? cleaned : prompt;
 
-      const { answer, citations } = await chatWithSearch(getHistory(key), question, {
+      // ดึงบริบทเสริมแบบขนาน (ข้อความที่ reply, ไฟล์/รูปแนบ, ประวัติห้องถ้าว่าง)
+      const [refContext, attachments] = await Promise.all([
+        fetchReferencedContext(message),
+        extractAttachments(message),
+        bootstrapHistoryIfEmpty(message, key),
+      ]);
+
+      const speaker =
+        message.member?.displayName || message.author.displayName || message.author.username;
+
+      const promptParts = [
+        refContext,
+        `[${speaker}]: ${question}`,
+        ...attachments.textBlocks,
+      ].filter((part): part is string => Boolean(part));
+
+      const fullPrompt = promptParts.join("\n\n");
+
+      const onProgress = (partialText: string, state: { thinking: boolean }): void => {
+        const ts = Date.now();
+        if (!partialText) {
+          if (state.thinking && !replyMsg && ts - lastEditAt >= 800) {
+            lastEditAt = ts;
+            streamChain = streamChain.then(async () => {
+              if (replyMsg) return;
+              try {
+                replyMsg = await message.reply("💭 กำลังคิดคำตอบ...");
+                stopTyping();
+              } catch {
+                // ignore
+              }
+            });
+          }
+          return;
+        }
+
+        if (lastEditAt !== 0 && ts - lastEditAt < STREAM_EDIT_INTERVAL_MS) return;
+        if (!replyMsg && partialText.length < 20) return;
+
+        lastEditAt = ts;
+        const preview =
+          partialText.length > 1900
+            ? `${partialText.slice(0, 1896)}...▌`
+            : `${partialText} ▌`;
+
+        streamChain = streamChain.then(async () => {
+          try {
+            if (!replyMsg) {
+              replyMsg = await message.reply(preview);
+              stopTyping();
+            } else {
+              await replyMsg.edit(preview);
+            }
+          } catch {
+            // ignore transient stream edit errors
+          }
+        });
+      };
+
+      const { answer, citations } = await chatWithSearch(getHistory(key), fullPrompt, {
         search: useSearch,
+        imageUrls: attachments.imageUrls,
+        onProgress,
       });
 
-      addTurn(key, { role: "user", content: question });
+      await streamChain;
+      stopTyping();
+
+      addTurn(key, {
+        role: "user",
+        content: `[${speaker}]: ${question}${attachments.textBlocks.length > 0 ? " [แนบไฟล์]" : ""}`,
+      });
       addTurn(key, { role: "assistant", content: answer });
 
       const sources =
@@ -201,7 +418,12 @@ async function respond(message: Message, prompt: string): Promise<void> {
           : "";
 
       const chunks = splitText(answer + sources);
-      await message.reply(chunks[0]!);
+      if (replyMsg) {
+        await (replyMsg as Message).edit(chunks[0]!);
+      } else {
+        await message.reply(chunks[0]!);
+      }
+
       const channel = message.channel;
       if ("send" in channel && typeof channel.send === "function") {
         for (const chunk of chunks.slice(1)) {
@@ -209,16 +431,21 @@ async function respond(message: Message, prompt: string): Promise<void> {
         }
       }
     } catch (error) {
+      stopTyping();
+      await streamChain.catch(() => undefined);
       console.error("ตอบข้อความไม่สำเร็จ:", error);
-      await message.reply(`❌ ตอบไม่สำเร็จ: ${errorMessage(error)}`);
+      const errText = `❌ ตอบไม่สำเร็จ: ${errorMessage(error)}`;
+      if (replyMsg) {
+        await (replyMsg as Message).edit(errText).catch(() => undefined);
+      } else {
+        await message.reply(errText).catch(() => undefined);
+      }
     }
   });
 }
 
 /**
  * เปิด HTTP server เล็ก ๆ ไว้ตรวจสุขภาพ (health check)
- * แพลตฟอร์มคลาวด์หลายเจ้า (Fly.io / Render) ต้องการ URL ที่ตอบกลับ 200
- * และบางเจ้าจะกำหนด PORT ให้เราใช้
  */
 function startHealthServer(port: number): void {
   const actualPort = Number(process.env.PORT) || port;

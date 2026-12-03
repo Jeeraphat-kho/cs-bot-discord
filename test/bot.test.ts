@@ -1,0 +1,157 @@
+import { describe, it, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+
+// ปิดการเขียนไฟล์ความจำระหว่างรันเทส
+process.env.MEMORY_FILE = "false";
+
+const {
+  splitText,
+  stripThinkingTags,
+  hasPendingThinkBlock,
+  isAllowedChannelFor,
+  removeMention,
+} = await import("../src/utils.js");
+const { shouldSearch, stripSearchPrefix, extractUrls } = await import("../src/search.js");
+const { runExclusive } = await import("../src/queue.js");
+const {
+  addTurn,
+  getHistory,
+  clearHistory,
+  clearAllHistories,
+  seedHistory,
+  hasHistory,
+} = await import("../src/memory.js");
+
+describe("utils", () => {
+  it("splitText preserves fenced code blocks across chunks", () => {
+    const codeLines = Array.from({ length: 40 }, (_, i) => `console.log("line ${i + 1}");`).join("\n");
+    const input = `นี่คือตัวอย่างโค้ด:\n\`\`\`ts\n${codeLines}\n\`\`\`\nจบแล้วครับ`;
+    const chunks = splitText(input, 450);
+
+    assert.ok(chunks.length >= 2);
+    for (const chunk of chunks) {
+      assert.ok(chunk.length <= 450, `chunk exceeded maxLength: ${chunk.length}`);
+      const fenceCount = (chunk.match(/```/g) ?? []).length;
+      assert.equal(fenceCount % 2, 0, `unbalanced code fence in chunk:\n${chunk}`);
+    }
+    assert.ok(chunks[1]!.startsWith("```ts\n"));
+  });
+
+  it("stripThinkingTags removes completed and optionally unclosed <think> blocks", () => {
+    assert.equal(
+      stripThinkingTags("<think>คิดในใจ...</think>\nสวัสดีครับ"),
+      "สวัสดีครับ",
+    );
+    assert.equal(
+      stripThinkingTags("<think>กำลังคิดอยู่", true),
+      "",
+    );
+    assert.equal(hasPendingThinkBlock("<think>ยังคิดไม่เสร็จ"), true);
+    assert.equal(hasPendingThinkBlock("<think>เสร็จแล้ว</think> ตอบ"), false);
+  });
+
+  it("isAllowedChannelFor checks channel id, name, and parent thread", () => {
+    assert.equal(isAllowedChannelFor([], "123", null), true);
+    assert.equal(isAllowedChannelFor(["ai"], "123", { name: "ai" }), true);
+    assert.equal(isAllowedChannelFor(["ai"], "123", { name: "general" }), false);
+    assert.equal(
+      isAllowedChannelFor(["ai"], "999", {
+        name: "thread-1",
+        parent: { id: "555", name: "ai" },
+      }),
+      true,
+    );
+    assert.equal(
+      isAllowedChannelFor(["555"], "999", {
+        name: "thread-1",
+        parent: { id: "555", name: "other" },
+      }),
+      true,
+    );
+  });
+
+  it("removeMention strips bot mention formats", () => {
+    assert.equal(removeMention("<@12345> สวัสดี", "12345"), "สวัสดี");
+    assert.equal(removeMention("<@!12345>   ช่วยดูหน่อย", "12345"), "ช่วยดูหน่อย");
+  });
+});
+
+describe("search routing", () => {
+  it("does NOT trigger web search on normal coding or conceptual questions", () => {
+    assert.equal(shouldSearch("async/await คืออะไร"), false);
+    assert.equal(shouldSearch("ทำไมโค้ด TypeScript นี้ถึง error?"), false);
+    assert.equal(shouldSearch("ช่วยอธิบาย Big O หน่อยได้ไหม"), false);
+    assert.equal(shouldSearch("วันนี้วันอะไร"), false);
+    assert.equal(shouldSearch("ตอนนี้กี่โมง?"), false);
+  });
+
+  it("triggers web search for explicit commands and live real-world queries", () => {
+    assert.equal(shouldSearch("ค้นหา Node.js 24 features"), true);
+    assert.equal(shouldSearch("search TypeScript 5.8"), true);
+    assert.equal(shouldSearch("สภาพอากาศเชียงใหม่วันนี้"), true);
+    assert.equal(shouldSearch("ข่าว AI ล่าสุด"), true);
+    assert.equal(shouldSearch("ราคาทองวันนี้เท่าไหร่"), true);
+    assert.equal(shouldSearch("ผลบอลเมื่อคืน"), true);
+  });
+
+  it("stripSearchPrefix and extractUrls clean inputs properly", () => {
+    assert.equal(stripSearchPrefix("ค้นหา: ราคาทองวันนี้"), "ราคาทองวันนี้");
+    assert.equal(stripSearchPrefix("google TypeScript docs"), "TypeScript docs");
+    assert.deepEqual(
+      extractUrls("ช่วยสรุป https://example.com/a?x=1, และ https://github.com/test."),
+      ["https://example.com/a?x=1", "https://github.com/test"],
+    );
+  });
+});
+
+describe("queue & memory", () => {
+  beforeEach(() => {
+    clearAllHistories();
+  });
+
+  it("runExclusive executes tasks sequentially per key even if one fails", async () => {
+    const order: string[] = [];
+    const p1 = runExclusive("k1", async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      order.push("first");
+      return 1;
+    });
+    const p2 = runExclusive("k1", async () => {
+      order.push("second-fail");
+      throw new Error("boom");
+    });
+    const p3 = runExclusive("k1", async () => {
+      order.push("third");
+      return 3;
+    });
+
+    assert.equal(await p1, 1);
+    await assert.rejects(p2, /boom/);
+    assert.equal(await p3, 3);
+    assert.deepEqual(order, ["first", "second-fail", "third"]);
+  });
+
+  it("memory stores, seeds, trims, and clears history safely", () => {
+    const key = "channel:test";
+    assert.equal(hasHistory(key), false);
+
+    seedHistory(key, [
+      { role: "user", content: "[Alice]: hi" },
+      { role: "assistant", content: "hello" },
+    ]);
+    assert.equal(hasHistory(key), true);
+    assert.equal(getHistory(key).length, 2);
+
+    // seedHistory should not overwrite existing history
+    seedHistory(key, [{ role: "user", content: "ignored" }]);
+    assert.equal(getHistory(key).length, 2);
+
+    addTurn(key, { role: "user", content: "[Bob]: " + "x".repeat(4000) });
+    const history = getHistory(key);
+    assert.equal(history.length, 3);
+    assert.ok(history[2]!.content.length <= 3503);
+
+    clearHistory(key);
+    assert.equal(hasHistory(key), false);
+  });
+});
