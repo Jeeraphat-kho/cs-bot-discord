@@ -1,8 +1,11 @@
 import {
+  ChannelType,
   ChatInputCommandInteraction,
   SlashCommandBuilder,
   SlashCommandOptionsOnlyBuilder,
+  SlashCommandSubcommandsOnlyBuilder,
   EmbedBuilder,
+  PermissionFlagsBits,
   REST,
   MessageFlags,
 } from "discord.js";
@@ -11,10 +14,14 @@ import { addTurn, clearHistory, getHistory, getMemoryStats } from "./memory.js";
 import { chatWithSearch, type Citation } from "./llm.js";
 import { shouldSearch, stripSearchPrefix } from "./search.js";
 import { runExclusive } from "./queue.js";
+import { ttsCommand } from "./tts-command.js";
 import { isAllowedChannelFor, splitText } from "./utils.js";
 
 export interface CommandDefinition {
-  data: SlashCommandBuilder | SlashCommandOptionsOnlyBuilder;
+  data:
+    | SlashCommandBuilder
+    | SlashCommandOptionsOnlyBuilder
+    | SlashCommandSubcommandsOnlyBuilder;
   execute: (interaction: ChatInputCommandInteraction) => Promise<void>;
 }
 
@@ -139,6 +146,40 @@ function formatUptime(seconds: number): string {
   if (days > 0) return `${days}d ${hours}h ${minutes}m`;
   if (hours > 0) return `${hours}h ${minutes}m`;
   return `${minutes}m ${total % 60}s`;
+}
+
+async function resolveSendableChannel(
+  interaction: ChatInputCommandInteraction,
+  channelId: string,
+) {
+  const targetChannel = await interaction.client.channels.fetch(channelId).catch(() => null);
+
+  if (
+    !targetChannel ||
+    !("send" in targetChannel) ||
+    typeof targetChannel.send !== "function"
+  ) {
+    await interaction.editReply("❌ ไม่พบช่องที่ระบุ หรือไม่สามารถส่งข้อความไปยังช่องนี้ได้");
+    return null;
+  }
+
+  if (
+    interaction.guild?.members.me &&
+    "permissionsFor" in targetChannel &&
+    typeof targetChannel.permissionsFor === "function"
+  ) {
+    const perms = targetChannel.permissionsFor(interaction.guild.members.me);
+    const canSend = targetChannel.isThread()
+      ? perms?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessagesInThreads])
+      : perms?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages]);
+
+    if (!canSend) {
+      await interaction.editReply(`🚫 บอทไม่มีสิทธิ์ส่งข้อความในช่อง <#${targetChannel.id}>`);
+      return null;
+    }
+  }
+
+  return targetChannel;
 }
 
 export const commands: CommandDefinition[] = [
@@ -359,6 +400,146 @@ export const commands: CommandDefinition[] = [
       await interaction.editReply({ embeds: [embed] });
     },
   },
+  {
+    data: new SlashCommandBuilder()
+      .setName("send")
+      .setDescription("ส่งข้อความไปยังช่องอื่นในเซิร์ฟเวอร์ (ส่งตรงตามข้อความที่พิมพ์)")
+      .addChannelOption((option) =>
+        option
+          .setName("channel")
+          .setDescription("ช่องที่ต้องการให้บอทส่งข้อความไป")
+          .addChannelTypes(
+            ChannelType.GuildText,
+            ChannelType.GuildAnnouncement,
+            ChannelType.PublicThread,
+            ChannelType.PrivateThread,
+            ChannelType.AnnouncementThread,
+          )
+          .setRequired(true),
+      )
+      .addStringOption((option) =>
+        option
+          .setName("message")
+          .setDescription("ข้อความที่ต้องการส่ง")
+          .setRequired(true),
+      ),
+    async execute(interaction) {
+      if (!(await ensureAllowed(interaction))) return;
+
+      const targetOption = interaction.options.getChannel("channel", true);
+      const messageText = interaction.options.getString("message", true).trim();
+
+      if (!messageText) {
+        await interaction.reply({
+          content: "⚠️ กรุณาระบุข้อความที่ต้องการส่งด้วยครับ",
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+      const targetChannel = await resolveSendableChannel(interaction, targetOption.id);
+      if (!targetChannel) return;
+
+      try {
+        for (const chunk of splitText(messageText, 1950)) {
+          await targetChannel.send(chunk);
+        }
+        await interaction.editReply(`✅ ส่งข้อความไปยัง <#${targetChannel.id}> เรียบร้อยแล้ว`);
+      } catch (error) {
+        console.error("ส่งข้อความไปยังช่องอื่นไม่สำเร็จ:", error);
+        await interaction.editReply(
+          `❌ ส่งข้อความไปยัง <#${targetChannel.id}> ไม่สำเร็จ (กรุณาตรวจสอบสิทธิ์ของบอทในช่องนั้น)`,
+        );
+      }
+    },
+  },
+  {
+    data: new SlashCommandBuilder()
+      .setName("send-by")
+      .setDescription("ถาม AI แล้วให้บอทส่งคำตอบไปยังช่องอื่นในเซิร์ฟเวอร์")
+      .addChannelOption((option) =>
+        option
+          .setName("channel")
+          .setDescription("ช่องที่ต้องการให้บอทส่งคำตอบไป")
+          .addChannelTypes(
+            ChannelType.GuildText,
+            ChannelType.GuildAnnouncement,
+            ChannelType.PublicThread,
+            ChannelType.PrivateThread,
+            ChannelType.AnnouncementThread,
+          )
+          .setRequired(true),
+      )
+      .addStringOption((option) =>
+        option
+          .setName("message")
+          .setDescription("คำถามหรือข้อความที่ต้องการให้ AI ตอบ")
+          .setRequired(true),
+      ),
+    async execute(interaction) {
+      if (!(await ensureAllowed(interaction))) return;
+
+      const targetOption = interaction.options.getChannel("channel", true);
+      const rawPrompt = interaction.options.getString("message", true).trim();
+
+      if (!rawPrompt) {
+        await interaction.reply({
+          content: "⚠️ กรุณาระบุคำถามหรือข้อความด้วยครับ",
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+      const targetChannel = await resolveSendableChannel(interaction, targetOption.id);
+      if (!targetChannel) return;
+
+      const useSearch = shouldSearch(rawPrompt);
+      const cleaned = useSearch ? stripSearchPrefix(rawPrompt) : rawPrompt;
+      const question = cleaned.length >= 3 ? cleaned : rawPrompt;
+
+      await showWorking(
+        interaction,
+        useSearch ? "🔄 กำลังค้นข้อมูลจากอินเทอร์เน็ต..." : "💭 กำลังคิดคำตอบ...",
+      );
+
+      try {
+        const speaker = interaction.user.displayName || interaction.user.username;
+        const targetKey = `channel:${targetChannel.id}`;
+        const { answer, citations } = await runExclusive(targetKey, async () => {
+          const taggedPrompt = `[${speaker}]: ${question}`;
+          const result = await chatWithSearch(getHistory(targetKey), taggedPrompt, {
+            search: useSearch,
+          });
+          addTurn(targetKey, { role: "user", content: taggedPrompt });
+          addTurn(targetKey, { role: "assistant", content: result.answer });
+          return result;
+        });
+
+        const sources =
+          citations.length > 0
+            ? `\n\n📚 แหล่งอ้างอิง: ${citations
+                .slice(0, 5)
+                .map((c) => `<${c.url}>`)
+                .join(" ")}`
+            : "";
+
+        for (const chunk of splitText(answer + sources, 1950)) {
+          await targetChannel.send(chunk);
+        }
+        await interaction.editReply(`✅ ส่งคำตอบไปยัง <#${targetChannel.id}> เรียบร้อยแล้ว`);
+      } catch (error) {
+        console.error("ส่งคำตอบไปยังช่องอื่นไม่สำเร็จ:", error);
+        await interaction.editReply(
+          `❌ ส่งคำตอบไปยัง <#${targetChannel.id}> ไม่สำเร็จ (กรุณาตรวจสอบสิทธิ์ของบอทในช่องนั้น)`,
+        );
+      }
+    },
+  },
+  ttsCommand,
 ];
 
 export function findCommand(name: string): CommandDefinition | undefined {

@@ -12,7 +12,9 @@ import { chatWithSearch } from "./llm.js";
 import { addTurn, getHistory, hasHistory, seedHistory, type ChatTurn } from "./memory.js";
 import { commands, findCommand } from "./commands.js";
 import { runExclusive } from "./queue.js";
+import { startReminderScheduler } from "./reminders.js";
 import { shouldSearch, stripSearchPrefix } from "./search.js";
+import { handleVoiceStateUpdate, speakMessage } from "./tts.js";
 import { errorMessage, isAllowedChannelFor, removeMention, splitText } from "./utils.js";
 
 let client: Client;
@@ -60,6 +62,7 @@ function createClient(useMessageContent: boolean): Client {
   const intents: GatewayIntentBits[] = [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.GuildVoiceStates,
   ];
 
   if (useMessageContent) {
@@ -88,6 +91,7 @@ function createClient(useMessageContent: boolean): Client {
   created.once(Events.ClientReady, (ready) => {
     console.log(`บอทออนไลน์แล้ว: ${ready.user.tag}`);
     console.log(`คำสั่งที่ลงทะเบียน: ${commands.map((c) => c.data.name).join(", ")}`);
+    startReminderScheduler(ready);
     if (!useMessageContent) {
       console.warn(
         "⚠️  กำลังทำงานโหมด slash-command only (เปิด Message Content Intent ใน Developer Portal เพื่อให้บอทอ่านข้อความใน channel ได้)",
@@ -97,6 +101,10 @@ function createClient(useMessageContent: boolean): Client {
 
   created.on(Events.MessageCreate, (message) => {
     void handleMessage(message);
+  });
+
+  created.on(Events.VoiceStateUpdate, (_oldState, newState) => {
+    handleVoiceStateUpdate(newState.guild);
   });
 
   created.on(Events.InteractionCreate, (interaction) => {
@@ -152,7 +160,10 @@ function isExpiredInteraction(error: unknown): boolean {
 
 async function handleMessage(message: Message): Promise<void> {
   if (message.author.bot || message.author.id === client.user?.id) return;
-  if (!message.guild) return; // รองรับเฉพาะในเซิร์ฟเวอร์ก่อน
+  if (!message.inGuild()) return; // รองรับเฉพาะในเซิร์ฟเวอร์ก่อน
+
+  // TTS มีช่องของตัวเอง ไม่ขึ้นกับ ALLOWED_CHANNELS
+  speakMessage(message);
 
   const content = message.content.trim();
 

@@ -9,6 +9,7 @@
 - **จำบทสนทนา** แยกตามแต่ละ channel (ปรับจำนวนข้อความได้)
 - Slash commands: `/chat`, `/ask`, `/reset`, `/botinfo`, `/status`, `/search`
 - **ค้นข้อมูลจากเว็บ** ได้ (`/search` หรือถามเรื่องที่ต้องใช้ข้อมูลล่าสุด) พร้อมแหล่งอ้างอิง
+- **อ่านแชทออกเสียง (TTS)** ในห้องเสียง เลือกช่องที่จะให้อ่านได้ (`/tts`)
 - ตอบคำสั่งที่ใช้เวลานานได้ โดยรอผ่าน `deferReply` (ไม่ติดลิมิต 3 วินาทีของ Discord)
 - ป้องกันการตอบซ้ำด้วย **cooldown** และ **คิวต่อ channel** (ไม่ให้ข้อความหลุดลำดับ)
 - ตัดข้อความยาวเกินลิมิต 2,000 ตัวอักษรของ Discord ให้อัตโนมัติ
@@ -35,7 +36,7 @@ npm install
 6. เชิญบอทเข้าเซิร์ฟเวอร์ ผ่านหน้า **OAuth2 → URL Generator** ใน Developer Portal
    - เลือก scope: `bot`, `applications.commands`
    - กด **Copy Link** แล้วเปิดลิงก์นั้นเพื่อเชิญบอทเข้าเซิร์ฟเวอร์
-   - สิทธิ์ที่ต้องมี: `View Channel`, `Send Messages`, `Send Messages in Threads`, `Embed Links`, `Read Message History`, `Use Slash Commands`, `Add Reactions`, `Use External Emojis`
+   - สิทธิ์ที่ต้องมี: `View Channel`, `Send Messages`, `Send Messages in Threads`, `Embed Links`, `Read Message History`, `Use Slash Commands`, `Add Reactions`, `Use External Emojis` และ `Connect`, `Speak` (สำหรับ TTS)
 
 ### 3. ตั้งค่าไฟล์ `.env`
 
@@ -117,6 +118,25 @@ npm run build && npm start   # โหมด production
 ```
 
 > ใช้เวลาประมาณ 8–30 วินาที บอทจะรอให้เสร็จแล้วแก้ข้อความเดิม โดยใช้ `deferReply` จึงไม่ติดลิมิต 3 วินาทีของ Discord
+
+## 🔊 อ่านแชทออกเสียง (TTS)
+
+เข้าห้องเสียงก่อน แล้วสั่ง `/tts join channel:#ช่องที่จะให้อ่าน` จากนั้นพิมพ์อะไรในช่องนั้น บอทจะอ่านตาม
+
+| คำสั่ง | ทำอะไร |
+|---|---|
+| `/tts join [channel]` | เรียกบอทเข้าห้องเสียงที่คุณอยู่ ถ้าไม่ใส่ช่อง จะใช้ช่องที่ตั้งไว้ล่าสุด หรือช่องที่พิมพ์คำสั่ง |
+| `/tts channel` | เปลี่ยนช่องที่ให้อ่าน |
+| `/tts voice` | เลือกเสียง: ผู้หญิงแบบ Google Translate (ค่าเริ่มต้น), ผู้ชาย Niwat, ผู้หญิง Ava |
+| `/tts skip` | ข้ามข้อความที่กำลังอ่าน |
+| `/tts leave` | ให้บอทออกจากห้องเสียง |
+
+- ช่องที่อ่านไม่ขึ้นกับ `ALLOWED_CHANNELS` และต้องเปิด **Message Content Intent**
+- ลิงก์ โค้ด และสปอยล์จะไม่ถูกอ่านเนื้อหา ข้อความยาวจะอ่านแค่ 500 ตัวอักษรแรก
+- ถ้าบอทกด ⚠️ ที่ข้อความ แปลว่าอ่านไม่สำเร็จหรือคิวเต็ม
+- บอทออกจากห้องเองเมื่อไม่มีคนอยู่ครบ 1 นาที
+- ข้อความที่อ่านจะถูกส่งไปแปลงเป็นเสียงที่ Google Translate หรือ Edge TTS ของ Microsoft ตามเสียงที่เลือก (ฟรี ไม่ใช้ API key แต่ไม่ใช่ API ทางการ อาจใช้ไม่ได้เป็นบางช่วง)
+- การตั้งค่าเก็บที่ `data/tts.json` เครื่องที่รันต้องใช้ Node.js 22.12 ขึ้นไป และต่อ UDP ออกได้ (ไม่ต้องมี ffmpeg)
 
 ## ☁️ รัน 24 ชั่วโมง (ไม่ต้องเปิดคอมพิวเตอร์)
 
@@ -221,6 +241,9 @@ src/
   queue.ts     # คิวเรียงงานต่อ channel
   utils.ts     # ฟังก์ชันช่วยเหลือ
   search.ts    # web search (native + fallback)
+  tts.ts       # เข้าห้องเสียง + อ่านข้อความ
+  google-tts.ts # เสียงแบบ Google Translate
+  tts-command.ts # คำสั่ง /tts
   deploy.ts    # สคริปต์ลงทะเบียน slash commands
 Dockerfile     # สำหรับ Docker / Railway / Render
 docker-compose.yml

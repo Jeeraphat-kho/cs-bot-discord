@@ -11,3 +11,4 @@ README.md
 ecosystem.config.cjs
 verify.mjs
 check-proc.ps1
+.npm

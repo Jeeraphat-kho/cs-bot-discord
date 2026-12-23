@@ -57,6 +57,8 @@ export const config = {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean),
+  // ช่องสำหรับส่งการแจ้งเตือนอัตโนมัติ (ถ้าไม่ตั้ง จะใช้ช่องแรกใน ALLOWED_CHANNELS)
+  reminderChannelId: read("REMINDER_CHANNEL_ID", "1574033074830843914"),
   // port สำหรับ health check ของแพลตฟอร์มคลาวด์ (ตั้งเป็น 0 = ปิด)
   healthPort: (() => {
     const parsed = Number(read("HEALTH_PORT", "3000"));

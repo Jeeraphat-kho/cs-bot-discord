@@ -5,7 +5,7 @@
   "type": "module",
   "main": "dist/index.js",
   "engines": {
-    "node": ">=18.17"
+    "node": ">=22.12"
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
@@ -16,9 +16,13 @@
     "test": "tsx --test test/*.test.ts"
   },
   "dependencies": {
+    "@discordjs/voice": "^0.19.2",
     "discord.js": "^14.16.3",
     "dotenv": "^16.4.7",
-    "openai": "^4.77.3"
+    "mpg123-decoder": "^1.0.3",
+    "msedge-tts": "^2.1.1",
+    "openai": "^4.77.3",
+    "opusscript": "^0.0.8"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",

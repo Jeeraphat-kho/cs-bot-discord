@@ -13,6 +13,9 @@ const {
 } = await import("../src/utils.js");
 const { shouldSearch, stripSearchPrefix, extractUrls } = await import("../src/search.js");
 const { runExclusive } = await import("../src/queue.js");
+const { cleanForSpeech, escapeXml } = await import("../src/tts.js");
+const { splitForGoogle, toDiscordPcm } = await import("../src/google-tts.js");
+const { commands } = await import("../src/commands.js");
 const {
   addTurn,
   getHistory,
@@ -101,6 +104,48 @@ describe("search routing", () => {
       extractUrls("ช่วยสรุป https://example.com/a?x=1, และ https://github.com/test."),
       ["https://example.com/a?x=1", "https://github.com/test"],
     );
+  });
+});
+
+describe("tts", () => {
+  it("cleanForSpeech keeps plain text and replaces unreadable parts", () => {
+    assert.equal(cleanForSpeech("สวัสดีครับ  ทุกคน"), "สวัสดีครับ ทุกคน");
+    assert.equal(cleanForSpeech("ดูนี่ https://example.com/a?b=1 สิ"), "ดูนี่ ลิงก์ สิ");
+    assert.equal(cleanForSpeech("**เย้** <:pog:123456> 🎉"), "เย้");
+    assert.equal(cleanForSpeech("ลอง ```ts\nconst a = 1;\n``` ดู"), "ลอง โค้ด ดู");
+    assert.equal(cleanForSpeech("ตอนจบคือ ||พระเอกตาย||"), "ตอนจบคือ สปอยล์");
+  });
+
+  it("cleanForSpeech returns empty when nothing is speakable and caps length", () => {
+    assert.equal(cleanForSpeech("😂😂 ..."), "");
+    assert.equal(cleanForSpeech(""), "");
+    assert.ok(cleanForSpeech("ก".repeat(4000)).length < 520);
+  });
+
+  it("escapeXml prevents chat text from injecting SSML", () => {
+    assert.equal(escapeXml(`<break/> & "x"`), "&lt;break/&gt; &amp; &quot;x&quot;");
+  });
+
+  it("splitForGoogle respects the limit without losing text", () => {
+    const thai = "สวัสดีครับวันนี้อากาศดีมาก".repeat(20);
+    for (const input of [thai, "a".repeat(450)]) {
+      const chunks = splitForGoogle(input);
+      assert.ok(chunks.every((c) => c.length > 0 && c.length <= 200));
+      assert.equal(chunks.join(""), input);
+    }
+  });
+
+  it("toDiscordPcm upsamples to whole 20ms stereo frames", () => {
+    const pcm = toDiscordPcm(new Float32Array(2400).fill(0.5), 24_000); // 100ms
+    assert.equal(pcm.length, 3840 * 5);
+    assert.equal(pcm.readInt16LE(0), 16384);
+    assert.equal(pcm.readInt16LE(2), 16384);
+  });
+
+  it("all slash commands serialize for registration", () => {
+    const names = commands.map((c) => c.data.toJSON().name);
+    assert.ok(names.includes("tts"));
+    assert.equal(new Set(names).size, names.length);
   });
 });
 
