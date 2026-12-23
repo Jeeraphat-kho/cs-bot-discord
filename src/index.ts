@@ -163,7 +163,7 @@ async function handleMessage(message: Message): Promise<void> {
   if (!message.inGuild()) return; // รองรับเฉพาะในเซิร์ฟเวอร์ก่อน
 
   // TTS มีช่องของตัวเอง ไม่ขึ้นกับ ALLOWED_CHANNELS
-  speakMessage(message);
+  void speakMessage(message);
 
   const content = message.content.trim();
 

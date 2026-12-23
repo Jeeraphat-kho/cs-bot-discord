@@ -13,7 +13,7 @@ import {
   type AudioResource,
   type VoiceConnection,
 } from "@discordjs/voice";
-import type { Guild, Message, VoiceChannel } from "discord.js";
+import { ChannelType, type Guild, type Message, type VoiceChannel } from "discord.js";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import { synthesizeGoogle } from "./google-tts.js";
 import { runExclusive } from "./queue.js";
@@ -38,6 +38,8 @@ interface TtsSettings {
   /** ช่องข้อความที่ให้บอทอ่าน */
   channelId?: string;
   voice?: string;
+  /** false = ถูกสั่ง /tts leave ไว้ ยังไม่ต้องเข้าห้องเองจนกว่าจะเรียกใหม่ */
+  autoJoin?: boolean;
 }
 
 let settings: Record<string, TtsSettings> | null = null;
@@ -222,10 +224,12 @@ export function isTtsActive(guildId: string): boolean {
   return sessions.has(guildId);
 }
 
-export function joinTts(channel: VoiceChannel): Promise<void> {
+/** onlyIfIdle = ถ้าบอทอยู่ในห้องเสียงอื่นแล้ว ไม่ต้องย้ายตาม */
+export function joinTts(channel: VoiceChannel, onlyIfIdle = false): Promise<void> {
   const guild = channel.guild;
   return runExclusive(`tts:${guild.id}`, async () => {
     if (sessions.has(guild.id)) {
+      if (onlyIfIdle) return;
       if (guild.members.me?.voice.channelId === channel.id) return;
       leaveTts(guild.id);
     }
@@ -300,17 +304,49 @@ export function handleVoiceStateUpdate(guild: Guild): void {
   }
 }
 
-/** อ่านข้อความ ถ้าบอทอยู่ในห้องเสียงและข้อความมาจากช่องที่ตั้งไว้ */
-export function speakMessage(message: Message<true>): void {
-  const session = sessions.get(message.guildId);
-  if (!session) return;
-  const { channelId, voice } = getTtsSettings(message.guildId);
+/** การเข้าห้องอัตโนมัติที่กำลังทำอยู่ — ข้อความที่มาระหว่างนั้นใช้ผลร่วมกัน */
+const pendingJoins = new Map<string, Promise<void>>();
+
+function autoJoin(channel: VoiceChannel): Promise<void> {
+  const guildId = channel.guild.id;
+  let pending = pendingJoins.get(guildId);
+  if (!pending) {
+    pending = joinTts(channel, true).finally(() => pendingJoins.delete(guildId));
+    pendingJoins.set(guildId, pending);
+  }
+  return pending;
+}
+
+/** อ่านข้อความจากช่องที่ตั้งไว้ ถ้าบอทยังไม่อยู่ในห้องเสียงจะเข้าห้องที่ผู้พิมพ์อยู่ให้เอง */
+export async function speakMessage(message: Message<true>): Promise<void> {
+  const { channelId, voice, autoJoin: autoJoinEnabled } = getTtsSettings(message.guildId);
   if (message.channelId !== channelId) return;
 
   const text = cleanForSpeech(message.cleanContent);
   if (!text) return;
 
   const warn = () => void message.react("⚠️").catch(() => undefined);
+
+  if (!sessions.has(message.guildId)) {
+    if (autoJoinEnabled === false) return;
+    const voiceChannel = message.member?.voice.channel;
+    if (voiceChannel?.type !== ChannelType.GuildVoice) return; // ผู้พิมพ์ไม่ได้อยู่ในห้องเสียง
+    if (!voiceChannel.joinable || !voiceChannel.speakable) {
+      console.warn(`เข้าห้องเสียง ${voiceChannel.name} ไม่ได้: ไม่มีสิทธิ์ Connect/Speak หรือห้องเต็ม`);
+      warn();
+      return;
+    }
+    try {
+      await autoJoin(voiceChannel);
+    } catch (error) {
+      console.error("เข้าห้องเสียงอัตโนมัติไม่สำเร็จ:", error);
+      warn();
+      return;
+    }
+  }
+
+  const session = sessions.get(message.guildId);
+  if (!session) return;
   const queued = session.speaker.enqueue({ text, voice: voice ?? DEFAULT_VOICE, onError: warn });
   if (!queued) warn();
 }

@@ -67,7 +67,7 @@ async function join(interaction: ChatInputCommandInteraction<"cached">): Promise
   if (channelError) return channelError;
 
   await joinTts(voiceChannel);
-  updateTtsSettings(interaction.guildId, { channelId: textChannelId });
+  updateTtsSettings(interaction.guildId, { channelId: textChannelId, autoJoin: true });
   return `🔊 เข้าห้อง <#${voiceChannel.id}> แล้ว — พิมพ์ใน <#${textChannelId}> เดี๋ยวอ่านให้ครับ`;
 }
 
@@ -89,7 +89,7 @@ export const ttsCommand: CommandDefinition = {
     .addSubcommand((sub) =>
       sub
         .setName("channel")
-        .setDescription("เลือกช่องที่จะให้บอทอ่าน")
+        .setDescription("เลือกช่องที่จะให้บอทอ่าน (พิมพ์ในช่องนั้นแล้วบอทเข้าห้องเสียงเอง)")
         .addChannelOption((option) =>
           option
             .setName("channel")
@@ -111,7 +111,7 @@ export const ttsCommand: CommandDefinition = {
         ),
     )
     .addSubcommand((sub) => sub.setName("skip").setDescription("ข้ามข้อความที่กำลังอ่าน"))
-    .addSubcommand((sub) => sub.setName("leave").setDescription("ให้บอทออกจากห้องเสียง")),
+    .addSubcommand((sub) => sub.setName("leave").setDescription("ให้บอทออกจากห้องเสียง และหยุดเข้าเองชั่วคราว")),
 
   execute: async (interaction) => {
     if (!interaction.inCachedGuild()) {
@@ -138,10 +138,10 @@ export const ttsCommand: CommandDefinition = {
     if (subcommand === "channel") {
       const channelId = interaction.options.getChannel("channel", true).id;
       const channelError = await readableChannelError(interaction, channelId);
-      if (!channelError) updateTtsSettings(guildId, { channelId });
+      if (!channelError) updateTtsSettings(guildId, { channelId, autoJoin: true });
       reply =
         channelError ??
-        `✅ จะอ่านข้อความจาก <#${channelId}>${isTtsActive(guildId) ? "" : " — ใช้ `/tts join` เพื่อเรียกบอทเข้าห้องเสียง"}`;
+        `✅ จะอ่านข้อความจาก <#${channelId}>${isTtsActive(guildId) ? "" : " — เข้าห้องเสียงแล้วพิมพ์ในช่องนั้นได้เลย เดี๋ยวบอทตามเข้าไปเอง"}`;
     } else if (subcommand === "voice") {
       const voice = interaction.options.getString("voice", true);
       updateTtsSettings(guildId, { voice });
@@ -149,7 +149,8 @@ export const ttsCommand: CommandDefinition = {
     } else if (subcommand === "skip") {
       reply = skipTts(guildId) ? "⏭️ ข้ามแล้ว" : "ไม่มีข้อความที่กำลังอ่านอยู่ครับ";
     } else {
-      reply = leaveTts(guildId) ? "👋 ออกจากห้องเสียงแล้ว" : "บอทไม่ได้อยู่ในห้องเสียงครับ";
+      updateTtsSettings(guildId, { autoJoin: false });
+      reply = `${leaveTts(guildId) ? "👋 ออกจากห้องเสียงแล้ว" : "👋 ปิดการเข้าห้องอัตโนมัติแล้ว"} — จะไม่เข้าเองจนกว่าจะสั่ง \`/tts join\` หรือ \`/tts channel\``;
     }
     await interaction.editReply(reply);
   },
