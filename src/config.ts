@@ -37,7 +37,7 @@ export const config = {
   minResponseTokens: readNumber("MIN_RESPONSE_TOKENS", 2000),
   prefix: read("PREFIX", "!"),
   // ข้อความสถานะที่แสดงใต้ชื่อบอท
-  botActivity: read("BOT_ACTIVITY", "กำลังออนไลน์ที่ Jeeraphat Server"),
+  botActivity: read("BOT_ACTIVITY", "กำลังออนไลน์ที่ CSCMU45 Server"),
   systemPrompt: read("SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT),
   maxHistory: readNumber("MAX_HISTORY", 12),
   maxHistoryChars: readNumber("MAX_HISTORY_CHARS", 16000),
