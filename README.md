@@ -55,6 +55,7 @@ copy .env.example .env
 | `OPENAI_MODEL` | ชื่อโมเดล เช่น `gpt-4o-mini` |
 | `OPENAI_BASE_URL` | Base URL (OpenRouter / Ollama / LM Studio) เว้นว่าง = ใช้ของ OpenAI |
 | `PREFIX` | ตัวนำหน้าข้อความ ค่าเริ่มต้น `!` |
+| `BOT_ACTIVITY` | ข้อความสถานะใต้ชื่อบอท (ค่าเริ่มต้น `กำลังออนไลน์ที่ Jeeraphat Server`) |
 | `MAX_HISTORY` | จำบทสนทนากี่ข้อความ |
 | `SYSTEM_PROMPT` | บุคลิกและโทนของบอท |
 | `MAX_TOKENS` | จำกัดความยาวคำตอบ (tokens) — ค่าต่ำเกินไปจะทำให้ reasoning model ไม่ตอบ |

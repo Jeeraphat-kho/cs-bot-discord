@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import {
+  ActivityType,
   Client,
   Events,
   GatewayIntentBits,
@@ -72,6 +73,11 @@ function createClient(useMessageContent: boolean): Client {
   const created = new Client({
     intents,
     partials: [Partials.Channel, Partials.Message],
+    // ใช้ Custom Status เพื่อแสดงข้อความตรงตัว ไม่มีคำว่า "กำลังเล่น" นำหน้า
+    presence: {
+      status: "online",
+      activities: [{ name: "Custom Status", state: config.botActivity, type: ActivityType.Custom }],
+    },
   });
 
   created.on(Events.Error, (error) => {
