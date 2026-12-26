@@ -11,6 +11,7 @@ import {
   getTtsSettings,
   isTtsActive,
   joinTts,
+  killTts,
   leaveTts,
   skipTts,
   updateTtsSettings,
@@ -111,6 +112,9 @@ export const ttsCommand: CommandDefinition = {
         ),
     )
     .addSubcommand((sub) => sub.setName("skip").setDescription("ข้ามข้อความที่กำลังอ่าน"))
+    .addSubcommand((sub) =>
+      sub.setName("kill").setDescription("หยุดพูดทันที และล้างข้อความที่รออ่านทั้งหมด"),
+    )
     .addSubcommand((sub) => sub.setName("leave").setDescription("ให้บอทออกจากห้องเสียง และหยุดเข้าเองชั่วคราว")),
 
   execute: async (interaction) => {
@@ -148,6 +152,8 @@ export const ttsCommand: CommandDefinition = {
       reply = `✅ เปลี่ยนเป็นเสียง${TTS_VOICES.find((v) => v.value === voice)?.name ?? voice} แล้ว`;
     } else if (subcommand === "skip") {
       reply = skipTts(guildId) ? "⏭️ ข้ามแล้ว" : "ไม่มีข้อความที่กำลังอ่านอยู่ครับ";
+    } else if (subcommand === "kill") {
+      reply = killTts(guildId) ? "🛑 หยุดพูดและล้างคิวแล้ว" : "ไม่มีข้อความที่กำลังอ่านอยู่ครับ";
     } else {
       updateTtsSettings(guildId, { autoJoin: false });
       reply = `${leaveTts(guildId) ? "👋 ออกจากห้องเสียงแล้ว" : "👋 ปิดการเข้าห้องอัตโนมัติแล้ว"} — จะไม่เข้าเองจนกว่าจะสั่ง \`/tts join\` หรือ \`/tts channel\``;

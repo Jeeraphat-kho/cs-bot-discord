@@ -1,5 +1,8 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { Readable } from "node:stream";
+import { setTimeout as sleep } from "node:timers/promises";
+import { AudioPlayerStatus, StreamType, createAudioResource } from "@discordjs/voice";
 
 // ปิดการเขียนไฟล์ความจำระหว่างรันเทส
 process.env.MEMORY_FILE = "false";
@@ -13,7 +16,7 @@ const {
 } = await import("../src/utils.js");
 const { shouldSearch, stripSearchPrefix, extractUrls } = await import("../src/search.js");
 const { runExclusive } = await import("../src/queue.js");
-const { cleanForSpeech, escapeXml } = await import("../src/tts.js");
+const { Speaker, cleanForSpeech, escapeXml } = await import("../src/tts.js");
 const { splitForGoogle, toDiscordPcm } = await import("../src/google-tts.js");
 const { commands } = await import("../src/commands.js");
 const {
@@ -140,6 +143,48 @@ describe("tts", () => {
     assert.equal(pcm.length, 3840 * 5);
     assert.equal(pcm.readInt16LE(0), 16384);
     assert.equal(pcm.readInt16LE(2), 16384);
+  });
+
+  it("kill stops current speech, clears the queue and still accepts new messages", async () => {
+    const speaker = new Speaker();
+    const spoken: string[] = [];
+    Object.assign(speaker, {
+      synthesize: async ({ text }: { text: string }) => {
+        spoken.push(text);
+        await sleep(5);
+        return createAudioResource(Readable.from([Buffer.alloc(3840 * 50)]), {
+          inputType: StreamType.Raw,
+        });
+      },
+    });
+    const say = (text: string) => speaker.enqueue({ text, voice: "test" });
+    const isIdle = () => speaker.player.state.status === AudioPlayerStatus.Idle;
+
+    assert.equal(speaker.kill(), false);
+
+    // หยุดระหว่างกำลังเล่นเสียง
+    say("a");
+    say("b");
+    await sleep(50);
+    assert.equal(isIdle(), false);
+    assert.equal(speaker.kill(), true);
+    await sleep(50);
+    assert.ok(isIdle());
+    assert.deepEqual(spoken, ["a"]);
+
+    // หยุดระหว่างกำลังสังเคราะห์เสียง
+    say("c");
+    say("d");
+    assert.equal(speaker.kill(), true);
+    await sleep(50);
+    assert.ok(isIdle());
+    assert.deepEqual(spoken, ["a", "c"]);
+
+    say("e");
+    await sleep(50);
+    assert.equal(isIdle(), false);
+    assert.deepEqual(spoken, ["a", "c", "e"]);
+    speaker.close();
   });
 
   it("all slash commands serialize for registration", () => {
