@@ -143,6 +143,12 @@ export class Speaker {
     return true;
   }
 
+  /** หยุดข้อความที่กำลังอ่านและล้างคิวที่รออยู่ทั้งหมด (ข้อความใหม่หลังจากนี้ยังอ่านตามปกติ) */
+  kill(): boolean {
+    this.queue.length = 0;
+    return this.skip();
+  }
+
   close(): void {
     this.closed = true;
     this.queue.length = 0;
@@ -282,6 +288,10 @@ export function leaveTts(guildId: string): boolean {
 
 export function skipTts(guildId: string): boolean {
   return sessions.get(guildId)?.speaker.skip() ?? false;
+}
+
+export function killTts(guildId: string): boolean {
+  return sessions.get(guildId)?.speaker.kill() ?? false;
 }
 
 /** ออกจากห้องเสียงเองเมื่อไม่เหลือคนอยู่ในห้องครบ 1 นาที */
